@@ -1,4 +1,10 @@
 use alloc::vec;
+// E-OS R-F10: import the TYPE, not just the module. In a `std` build `Vec` arrives via the
+// prelude, so this file compiled; with `default-features = false` -- which is how the
+// bootloader consumes this crate -- there is no prelude and the build failed. That is why
+// the bootloader was resolving redoxfs from crates.io instead of this fork, leaving the code
+// that UNLOCKS an encrypted root a different codebase from the one that creates it.
+use alloc::vec::Vec;
 use core::ops;
 
 use crate::{BlockLevel, BlockTrait, RECORD_LEVEL};

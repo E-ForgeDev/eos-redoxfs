@@ -1,3 +1,9 @@
+// E-OS R-F10: import the TYPE, not just the module. In a `std` build `Vec` arrives via the
+// prelude, so this file compiled; with `default-features = false` -- which is how the
+// bootloader consumes this crate -- there is no prelude and the build failed. That is why
+// the bootloader was resolving redoxfs from crates.io instead of this fork, leaving the code
+// that UNLOCKS an encrypted root a different codebase from the one that creates it.
+use alloc::vec::Vec;
 use aes::Aes128;
 
 /// E-OS R-502: read /scheme/sys/cpu and report whether the CPU advertises AES
