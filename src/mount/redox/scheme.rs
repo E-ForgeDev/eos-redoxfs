@@ -28,6 +28,8 @@ use syscall::MunmapFlags;
 
 use redox_path::RedoxPath;
 
+use crate::IS_UMT;
+
 use crate::{Disk, FileSystem, Node, Transaction, TreeData, TreePtr, BLOCK_SIZE};
 
 use super::resource::{DirResource, Entry, FileMmapInfo, FileResource, Resource};
@@ -589,7 +591,38 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
         // println!("Unlinkat '{}' flags: {:X}", path, flags);
 
-        self.unlink_internal(start_ptr, &path.canonical(), flags, uid, gid)
+        // R-F19: `unmount_path()` asks us to unmount by rmdir-ing our own scheme root.
+        // Without this the request falls through to unlink_internal, which finds the root
+        // has no parent and returns EPERM -- so unmount_path could never unmount anything
+        // on Redox, and an in-process mount (the installer) then deadlocked in join(),
+        // because the only other way out of the serve loop is IS_UMT, set solely by the
+        // SIGTERM handler that only the standalone `redoxfs` binary installs.
+        //
+        // Measured on a live system before this change, with the instrument controlled:
+        //     rmdir /scheme/probe_nie_istnieje -> No such device
+        //     rmdir /scheme/file/nie-ma-tego   -> No such file or directory
+        //     rmdir /scheme/file               -> Operation not permitted   <-- this path
+        //
+        // Restricted to the process that owns this mount ON PURPOSE: honouring it for any
+        // caller would hand every uid-0 process a new way to unmount the live root
+        // filesystem with a plain rmdir. The in-process case needs no such capability,
+        // since the mounting and unmounting threads share a pid. Everyone else keeps
+        // getting EPERM, exactly as before.
+        //
+        // "Is the root" uses the same definition path_nodes() uses -- no non-trivial
+        // components -- rather than guessing the canonical spelling of an empty path.
+        // canonical() consumes the reference, so take it once and reuse it.
+        let canon = path.canonical();
+        let is_root = canon
+            .as_ref()
+            .split('/')
+            .all(|part| part.is_empty() || part == ".");
+        if is_root && ctx.pid == std::process::id() as usize {
+            IS_UMT.store(1, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        self.unlink_internal(start_ptr, &canon, flags, uid, gid)
     }
 
     /* Resource operations */

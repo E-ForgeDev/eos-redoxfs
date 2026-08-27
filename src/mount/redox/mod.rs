@@ -82,6 +82,11 @@ where
         }
     }
 
+    // R-F19: IS_UMT is process-global and nothing ever cleared it, so a second
+    // in-process mount would leave this loop immediately without serving a single
+    // request. Clear it now that the unmount it signalled has been honoured.
+    IS_UMT.store(0, Ordering::SeqCst);
+
     // Cleanup on unmount
     scheme.fs.cleanup()?;
 
