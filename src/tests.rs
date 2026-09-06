@@ -1223,3 +1223,63 @@ fn create_write_remove_should_not_leak_the_last_record() {
         );
     });
 }
+
+/// A directory must not lose entries when its leaf splits.
+///
+/// `add_dir_entry` (htree.rs) splits a full `DirList` by ENTRY COUNT, then fills the two halves
+/// with `DirList::append` and discards the `bool` it returns. A `DirList` holds 4092 bytes of
+/// variable-length entries, so a half whose entries do not fit loses the overflow silently while
+/// `add_dir_entry` still returns `Ok(Some(..))`. When every name in the leaf shares one
+/// `HTreeHash`, the boundary scan drags the split to 1 and the second half gets nearly
+/// everything -- so `create_node` reports success for names that are then unreachable, and takes
+/// pre-existing entries with them.
+///
+/// The `#[cfg(test)]` `HTreeHash::from_name` reads the number after `__`, so these names all
+/// collide by construction. Under the shipped hasher the same shape needs colliding 32-bit
+/// seahashes, which is why this is a library test and not a guest one.
+#[test]
+fn a_dir_split_must_not_lose_entries() {
+    with_redoxfs(|mut fs| {
+        let tree_ptr = TreePtr::<Node>::root();
+        let ctime = time::SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .unwrap();
+
+        let mut created = Vec::new();
+        for i in 0..400 {
+            let name = format!("entry{:04}__100", i);
+            match fs.tx(|tx| {
+                tx.create_node(
+                    tree_ptr,
+                    &name,
+                    Node::MODE_FILE | 0o644,
+                    ctime.as_secs(),
+                    ctime.subsec_nanos(),
+                )
+            }) {
+                // Running out of room is a legitimate answer; losing an entry is not.
+                Ok(_) => created.push(name),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            created.len() > 200,
+            "the probe never filled a DirList: only {} names were accepted",
+            created.len()
+        );
+
+        let mut missing = Vec::new();
+        for name in &created {
+            if fs.tx(|tx| tx.find_node(tree_ptr, name)).is_err() {
+                missing.push(name.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} of the {} names create_node accepted are unreachable, e.g. {:?}",
+            missing.len(),
+            created.len(),
+            &missing[..std::cmp::min(5, missing.len())]
+        );
+    });
+}

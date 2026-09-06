@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::{fmt, mem, ops, slice};
 use endian_num::Le;
-use syscall::error::{Error, Result, EEXIST, EIO};
+use syscall::error::{Error, Result, EEXIST, EIO, ENOSPC};
 
 use crate::{
     BlockLevel, BlockPtr, BlockRaw, BlockTrait, DirEntry, DirList, BLOCK_SIZE, RECORD_LEVEL,
@@ -336,21 +336,33 @@ pub fn add_dir_entry(
 
     let (entries1, entries2) = sorted_entries.split_at(split);
 
-    // Update the existing dir_list with the first half of the entries
-    let mut new_dir_list = DirList::empty(BlockLevel::default()).ok_or(Error::new(EIO))?;
+    // Build BOTH halves before anything is replaced. `DirList::append` returns false when the
+    // entry does not fit -- a `DirList` holds a fixed 4092 bytes of variable-length entries
+    // while this split is by entry COUNT -- and dropping that answer loses directory entries
+    // whose nodes have already been created and linked: `create_node` returns a valid node,
+    // `readdir` never lists the name again, and pre-existing entries in the same leaf go with
+    // it. ENOSPC is the honest answer. Filling both lists first also means a failure here
+    // leaves the caller's `dir_list` exactly as it was.
+    let mut first_half = DirList::empty(BlockLevel::default()).ok_or(Error::new(EIO))?;
     for entry in entries1.iter() {
-        new_dir_list.append(entry);
+        if !first_half.append(entry) {
+            return Err(Error::new(ENOSPC));
+        }
     }
-    let _ = mem::replace(dir_list, new_dir_list);
+    let mut second_half = DirList::empty(BlockLevel::default()).ok_or(Error::new(EIO))?;
+    for entry in entries2.iter() {
+        if !second_half.append(entry) {
+            return Err(Error::new(ENOSPC));
+        }
+    }
+
+    // Update the existing dir_list with the first half of the entries
+    let _ = mem::replace(dir_list, first_half);
     *htree_hash = entries_with_name_hash[entries1.len() - 1].0;
 
     // Return the second half of the entries as a new dir_list
-    let mut new_dir_list = DirList::empty(BlockLevel::default()).ok_or(Error::new(EIO))?;
-    for entry in entries2.iter() {
-        new_dir_list.append(entry);
-    }
     let new_name_hash = entries_with_name_hash[entries_with_name_hash.len() - 1].0;
-    Ok(Some((new_name_hash, new_dir_list)))
+    Ok(Some((new_name_hash, second_half)))
 }
 
 //
