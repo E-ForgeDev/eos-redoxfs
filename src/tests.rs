@@ -1102,3 +1102,124 @@ fn split_htree_with_multiple_levels_using_duplicates() {
         .unwrap();
     });
 }
+
+/// Truncating to zero must make the old bytes unreadable, not merely unreported.
+///
+/// Before the fix in `truncate_node_inner`, the shrink path left an inline node's bytes in the
+/// node and left a record-backed node's last, partial record attached (the deallocation range's
+/// exclusive upper bound used floor division), while the grow path returns immediately whenever
+/// `old_size` is record-aligned -- and zero is. `ftruncate(0)` followed by `ftruncate(n)` then
+/// handed the caller the original contents where POSIX requires zeros.
+#[test]
+fn truncate_to_zero_then_extend_reads_zeros() {
+    with_redoxfs(|mut fs| {
+        let tree_ptr = TreePtr::<Node>::root();
+        let ctime = time::SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .unwrap();
+        // 18 bytes stays inline (under size_of::<NodeLevelData>()); 10000 does not.
+        for (name, size) in [("inline", 18usize), ("record", 10000usize)] {
+            let pattern: Vec<u8> = (0..size).map(|i| b"SECRET-"[i % 7]).collect();
+            let node_ptr = fs
+                .tx(|tx| {
+                    tx.create_node(
+                        tree_ptr,
+                        name,
+                        Node::MODE_FILE | 0o644,
+                        ctime.as_secs(),
+                        ctime.subsec_nanos(),
+                    )
+                })
+                .unwrap()
+                .ptr();
+            fs.tx(|tx| {
+                tx.write_node(
+                    node_ptr,
+                    0,
+                    &pattern,
+                    ctime.as_secs(),
+                    ctime.subsec_nanos(),
+                )
+            })
+            .unwrap();
+            fs.tx(|tx| tx.truncate_node(node_ptr, 0, ctime.as_secs(), ctime.subsec_nanos()))
+                .unwrap();
+            fs.tx(|tx| {
+                tx.truncate_node(
+                    node_ptr,
+                    size as u64,
+                    ctime.as_secs(),
+                    ctime.subsec_nanos(),
+                )
+            })
+            .unwrap();
+
+            let mut buf = vec![0xFFu8; size];
+            let read = fs
+                .tx(|tx| {
+                    tx.read_node(node_ptr, 0, &mut buf, ctime.as_secs(), ctime.subsec_nanos())
+                })
+                .unwrap();
+            assert_eq!(read, size, "{name}: short read after re-extending");
+            let nonzero = buf[..read].iter().filter(|b| **b != 0).count();
+            assert_eq!(
+                nonzero, 0,
+                "{name}: {nonzero} of {size} bytes survived the truncate"
+            );
+        }
+    });
+}
+
+/// A file with content must give all of its blocks back when it is unlinked.
+///
+/// `release_node` truncates to zero before deallocating, so the record the shrink path failed to
+/// free was leaked for good: measured at one 4 KiB block per file, unrecoverable by any later
+/// allocator GC pass. 1024 files is `ALLOC_GC_THRESHOLD`, which is where the GC reclaims -- the
+/// same boundary `many_create_remove_should_not_increase_size` waits for.
+#[test]
+fn create_write_remove_should_not_leak_the_last_record() {
+    with_redoxfs(|mut fs| {
+        let tree_ptr = TreePtr::<Node>::root();
+        let ctime = time::SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .unwrap();
+        let payload = vec![0xA5u8; 10000];
+        let initially_free = fs.allocator().free();
+
+        for i in 0..ALLOC_GC_THRESHOLD {
+            let name = format!("leak{}", i);
+            let node_ptr = fs
+                .tx(|tx| {
+                    tx.create_node(
+                        tree_ptr,
+                        &name,
+                        Node::MODE_FILE | 0o644,
+                        ctime.as_secs(),
+                        ctime.subsec_nanos(),
+                    )
+                })
+                .unwrap()
+                .ptr();
+            fs.tx(|tx| {
+                tx.write_node(
+                    node_ptr,
+                    0,
+                    &payload,
+                    ctime.as_secs(),
+                    ctime.subsec_nanos(),
+                )
+            })
+            .unwrap();
+            fs.tx(|tx| tx.remove_node(tree_ptr, &name, Node::MODE_FILE))
+                .unwrap();
+        }
+
+        assert_eq!(
+            initially_free,
+            fs.allocator().free(),
+            "{} blocks did not come back after {} files with content were unlinked",
+            initially_free as i64 - fs.allocator().free() as i64,
+            ALLOC_GC_THRESHOLD
+        );
+    });
+}

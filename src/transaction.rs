@@ -1840,10 +1840,30 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 self.write_node_inner(node, &mut offset, &zeroes[start as usize..end as usize])?;
             }
             assert_eq!(offset, size);
-        } else if !node.data().has_inline_data() {
-            // Deallocate records
-            for record in
-                (size.div_ceil(record_level.bytes())..old_size / record_level.bytes()).rev()
+        } else if node.data().has_inline_data() {
+            // Shrinking an inline node. The bytes past the new size are still in the node, and
+            // nothing else clears them: the grow path below returns immediately when `old_size`
+            // is record-aligned -- zero is -- and `read_node_inner`'s inline path is bounded
+            // only by `node_size` against the whole inline slice. Without this, truncating to
+            // zero and extending back hands the caller its original bytes, and so does a sparse
+            // write past the new size.
+            if let Some(inline_data) = node.data_mut().inline_data_mut() {
+                let from = min(size as usize, inline_data.len());
+                inline_data[from..].fill(0);
+            }
+        } else {
+            // Deallocate records. The exclusive upper bound must round UP: with floor division
+            // the last, partial record of a file whose size is not a whole multiple of the
+            // record size is neither cleared nor freed -- for any file under one record that is
+            // the whole file, and truncating to zero gives the empty range 0..0. The pointer
+            // then survives, so the grow path's "a null record pointer reads as zeros"
+            // assumption is false and the old record comes back; and since `release_node`
+            // truncates to zero before deallocating, an unlinked file leaks that block for good.
+            // The LOWER bound keeps its div_ceil: a record the new size still reaches partway
+            // into must stay.
+            for record in (size.div_ceil(record_level.bytes())
+                ..old_size.div_ceil(record_level.bytes()))
+                .rev()
             {
                 self.remove_node_record_ptr(node, record)?;
             }
