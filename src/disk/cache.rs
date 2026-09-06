@@ -39,6 +39,12 @@ impl<T: Disk> DiskCache<T> {
         self.cache.insert(i, data);
         self.order.push_back(i);
     }
+
+    /// Forget a block. Used when a write stopped inside it, so this layer no longer knows what
+    /// the medium holds there and must go back to the disk for it.
+    fn invalidate(&mut self, i: u64) {
+        self.cache.remove(&i);
+    }
 }
 
 impl<T: Disk> Disk for DiskCache<T> {
@@ -63,20 +69,30 @@ impl<T: Disk> Disk for DiskCache<T> {
         }
 
         if failed {
-            self.inner.read_at(block, buffer)?;
+            // The count the disk gives back is the only thing that says how much of the buffer
+            // is real. Rebuilding it from buffer.len() reports a partial transfer as a full one
+            // and makes every short-read guard above this layer (Transaction::read_block,
+            // FileSystem::open) unreachable, so keep it and return it.
+            let count = self.inner.read_at(block, buffer)?;
+            // A disk that claims more than it was given nothing to fill is broken, but it must
+            // not be able to index past the caller's buffer from in here.
+            let count = cmp::min(count, buffer.len());
 
-            read = 0;
-            for i in 0..buffer.len().div_ceil(BLOCK_SIZE as usize) {
+            // Cache only whole blocks the disk actually filled: the tail past `count` still
+            // holds whatever the caller's buffer had, and caching that would serve it later as
+            // if it had come from the medium.
+            for i in 0..count / BLOCK_SIZE as usize {
                 let block_i = block + i as u64;
 
                 let buffer_i = i * BLOCK_SIZE as usize;
-                let buffer_j = cmp::min(buffer_i + BLOCK_SIZE as usize, buffer.len());
-                let buffer_slice = &buffer[buffer_i..buffer_j];
+                let buffer_slice = &buffer[buffer_i..buffer_i + BLOCK_SIZE as usize];
 
                 let mut cache_buf = [0; BLOCK_SIZE as usize];
-                read += copy_memory(buffer_slice, &mut cache_buf);
+                copy_memory(buffer_slice, &mut cache_buf);
                 self.insert(block_i, cache_buf);
             }
+
+            read = count;
         }
 
         Ok(read)
@@ -86,19 +102,27 @@ impl<T: Disk> Disk for DiskCache<T> {
         //TODO: Write only blocks that have changed
         // println!("Cache write at {}", block);
 
-        self.inner.write_at(block, buffer)?;
+        // A disk may accept less than it was asked for -- a request clamped at the end of a
+        // device or partition does exactly that. Returning buffer.len() regardless hides it:
+        // Transaction::sync's `count != raw.len()` check then cannot fire and the new
+        // generation header is committed over a block that was only partly written.
+        let written = self.inner.write_at(block, buffer)?;
+        let written = cmp::min(written, buffer.len());
 
-        let mut written = 0;
-        for i in 0..buffer.len().div_ceil(BLOCK_SIZE as usize) {
+        // Cache only the whole blocks the disk took. The block the write stopped inside is on
+        // the medium in a state this layer does not know, so drop any copy of it.
+        for i in 0..written / BLOCK_SIZE as usize {
             let block_i = block + i as u64;
 
             let buffer_i = i * BLOCK_SIZE as usize;
-            let buffer_j = cmp::min(buffer_i + BLOCK_SIZE as usize, buffer.len());
-            let buffer_slice = &buffer[buffer_i..buffer_j];
+            let buffer_slice = &buffer[buffer_i..buffer_i + BLOCK_SIZE as usize];
 
             let mut cache_buf = [0; BLOCK_SIZE as usize];
-            written += copy_memory(buffer_slice, &mut cache_buf);
+            copy_memory(buffer_slice, &mut cache_buf);
             self.insert(block_i, cache_buf);
+        }
+        if written % BLOCK_SIZE as usize != 0 {
+            self.invalidate(block + (written / BLOCK_SIZE as usize) as u64);
         }
 
         Ok(written)
