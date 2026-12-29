@@ -258,7 +258,8 @@ impl<D: Disk> Resource<D> for DirResource {
     }
 
     fn sync(&mut self, _fmaps: &mut Fmaps, _tx: &mut Transaction<D>) -> Result<()> {
-        Err(Error::new(EBADF))
+        // A directory has nothing of its own to write back, the caller syncs the filesystem
+        Ok(())
     }
 
     fn truncate(&mut self, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {

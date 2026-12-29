@@ -2,7 +2,7 @@ use crate::{
     htree::{HTreeHash, HTreeNode, HTreePtr, HTREE_IDX_ENTRIES},
     transaction::{level_data, level_data_mut, FsCtx},
     BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList, Disk, DiskMemory, DiskSparse,
-    FileSystem, Node, TreePtr, ALLOC_GC_THRESHOLD, BLOCK_SIZE,
+    FileSystem, Node, TreePtr, ALLOC_GC_THRESHOLD, BLOCK_SIZE, HEADER_RING,
 };
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
@@ -1289,8 +1289,10 @@ fn a_dir_split_must_not_lose_entries() {
 enum DiskEvent {
     Write(u64, Vec<u8>),
     Sync,
-    /// The test's own mark: this many transactions have been committed.
-    Committed(usize),
+    /// The test's own mark: this many rounds are done.
+    Done(usize),
+    /// The test's own mark: this many rounds must survive.
+    Durable(usize),
 }
 
 /// A disk with a volatile write cache, recorded so that the power can be cut at any moment.
@@ -1322,10 +1324,13 @@ impl Disk for PowerCutDisk {
 }
 
 /// Cut the power after every single write, with the unsynced writes reaching the medium in full,
-/// in part or not at all. The filesystem must open, hold every transaction committed before the
-/// cut, and have every file whole.
-#[test]
-fn power_cut_never_loses_the_filesystem() {
+/// in part or not at all. The filesystem must open and be exactly as it was after some round, not
+/// older than the last durable one.
+///
+/// `sync_every` is `None` for a filesystem that makes each transaction durable, and otherwise the
+/// number of rounds between two calls of `FileSystem::sync` with group commit. Returns the number
+/// of syncs the disk got.
+fn power_cut(sync_every: Option<usize>) -> usize {
     const SIZE: u64 = 4 * 1024 * 1024;
     const FILES: usize = 8;
     const ROUNDS: usize = 60;
@@ -1333,12 +1338,15 @@ fn power_cut_never_loses_the_filesystem() {
     const LEN: usize = 24 * 1024;
 
     let events = Rc::new(RefCell::new(Vec::new()));
+    let mark = |event| events.borrow_mut().push(event);
     let disk = PowerCutDisk {
         inner: DiskMemory::new(SIZE),
         events: events.clone(),
     };
     let mut fs = FileSystem::create(disk, None, 0, 0).unwrap();
-    events.borrow_mut().push(DiskEvent::Committed(0));
+    fs.set_group_commit(sync_every.is_some()).unwrap();
+    mark(DiskEvent::Done(0));
+    mark(DiskEvent::Durable(0));
 
     // Each round replaces one file, so blocks are freed and reused all the time.
     for round in 0..ROUNDS {
@@ -1352,7 +1360,12 @@ fn power_cut_never_loses_the_filesystem() {
             Ok(())
         })
         .unwrap();
-        events.borrow_mut().push(DiskEvent::Committed(round + 1));
+        mark(DiskEvent::Done(round + 1));
+        if sync_every.map_or(true, |every| (round + 1) % every == 0) {
+            fs.sync().unwrap();
+            assert!(!fs.needs_sync());
+            mark(DiskEvent::Durable(round + 1));
+        }
     }
     drop(fs);
 
@@ -1365,27 +1378,31 @@ fn power_cut_never_loses_the_filesystem() {
     };
 
     let events = events.borrow();
-    let mut durable = vec![0; SIZE as usize];
+    let mut medium = vec![0; SIZE as usize];
     let mut cached: Vec<(u64, &[u8])> = Vec::new();
-    let mut committed = None;
+    let mut done = 0;
+    let mut durable = None;
     let mut cuts = 0;
+    let mut syncs = 0;
     for event in events.iter() {
         match event {
-            DiskEvent::Committed(count) => committed = Some(*count),
+            DiskEvent::Done(count) => done = *count,
+            DiskEvent::Durable(count) => durable = Some(*count),
             DiskEvent::Write(block, data) => cached.push((*block, data)),
             DiskEvent::Sync => {
+                syncs += 1;
                 for (block, data) in cached.drain(..) {
                     let at = (block * BLOCK_SIZE) as usize;
-                    durable[at..at + data.len()].copy_from_slice(data);
+                    medium[at..at + data.len()].copy_from_slice(data);
                 }
             }
         }
         // Before mkfs has finished there is nothing to lose.
-        let Some(committed) = committed else { continue };
+        let Some(durable) = durable else { continue };
 
         for _ in 0..6 {
             let mut disk = DiskMemory::new(SIZE);
-            unsafe { disk.write_at(0, &durable).unwrap() };
+            unsafe { disk.write_at(0, &medium).unwrap() };
             for (block, data) in &cached {
                 let mut block_data = vec![0; data.len()];
                 unsafe { disk.read_at(*block, &mut block_data).unwrap() };
@@ -1401,11 +1418,11 @@ fn power_cut_never_loses_the_filesystem() {
             cuts += 1;
             let mut fs = FileSystem::open(disk, None, None, true)
                 .unwrap_or_else(|err| panic!("cut {cuts}: does not open: {err}"));
-            let mut newest = 0;
+            let mut found = Vec::new();
             for file in 0..FILES {
                 let name = format!("f{file}");
                 let Ok(node) = fs.tx(|tx| tx.find_node(TreePtr::root(), &name)) else {
-                    assert!(file >= committed, "cut {cuts}: {name} is gone");
+                    found.push(0);
                     continue;
                 };
                 let mut data = vec![0; LEN];
@@ -1414,14 +1431,106 @@ fn power_cut_never_loses_the_filesystem() {
                     .unwrap_or_else(|err| panic!("cut {cuts}: {name} is unreadable: {err}"));
                 assert_eq!(count, LEN, "cut {cuts}: {name} is short");
                 assert!(data.iter().all(|b| *b == data[0]), "cut {cuts}: {name}");
-                assert_eq!((data[0] as usize - 1) % FILES, file, "cut {cuts}: {name}");
-                newest = newest.max(data[0] as usize);
+                found.push(data[0] as usize);
             }
+            let newest = *found.iter().max().unwrap();
             assert!(
-                newest == committed || newest == committed + 1,
-                "cut {cuts}: {committed} transactions committed, {newest} found"
+                (durable..=done + 1).contains(&newest),
+                "cut {cuts}: {durable} rounds durable, {done} done, {newest} found"
             );
+            // The newest round that wrote each file, had the work stopped after `newest` rounds
+            let mut expected = vec![0; FILES];
+            for round in 0..newest {
+                expected[round % FILES] = round + 1;
+            }
+            assert_eq!(found, expected, "cut {cuts}: rounds are mixed");
         }
     }
     assert!(cuts > 1000, "only {cuts} cuts");
+    syncs
+}
+
+#[test]
+fn power_cut_never_loses_the_filesystem() {
+    power_cut(None);
+}
+
+#[test]
+fn power_cut_during_group_commit_undoes_only_the_newest() {
+    let single = power_cut(None);
+    let group = power_cut(Some(10));
+    assert!(group * 4 < single, "{group} syncs, {single} without");
+    // Never synced by the caller
+    power_cut(Some(usize::MAX));
+}
+
+/// Without any call of `sync`, the freed blocks must still come back when the disk is full, and
+/// none may be missing from the allocator log, which is rebuilt every `ALLOC_GC_THRESHOLD`.
+fn group_commit_never_leaks_blocks(size: u64) {
+    const LEN: usize = 64 * 1024;
+    let mut fs = FileSystem::create(DiskMemory::new(size), None, 0, 0).unwrap();
+    fs.set_group_commit(true).unwrap();
+    let node = fs
+        .tx(|tx| tx.create_node(TreePtr::root(), "file", Node::MODE_FILE | 0o644, 0, 0))
+        .unwrap();
+
+    let mut data = vec![0; LEN];
+    for round in 0..ALLOC_GC_THRESHOLD + 100 {
+        // Incompressible, so that every round needs new blocks
+        let mut state = round + 1;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        fs.tx(|tx| tx.write_node(node.ptr(), 0, &data, round, 0))
+            .unwrap_or_else(|err| panic!("round {round}: {err}"));
+    }
+    fs.sync().unwrap();
+    let free = fs.free_blocks();
+    assert_eq!(free, fs.allocator().free());
+
+    let mut fs = FileSystem::open(fs.disk, None, None, false).unwrap();
+    assert_eq!(fs.allocator().free(), free);
+    let mut read = vec![0; LEN];
+    fs.tx(|tx| tx.read_node(node.ptr(), 0, &mut read, 0, 0))
+        .unwrap();
+    assert!(read == data);
+}
+
+#[test]
+fn group_commit_never_leaks_blocks_on_a_full_disk() {
+    group_commit_never_leaks_blocks(1536 * 1024);
+}
+
+#[test]
+fn group_commit_never_leaks_blocks_on_a_roomy_disk() {
+    group_commit_never_leaks_blocks(32 * 1024 * 1024);
+}
+
+/// The header ring must not come round to the last durable header before there is a newer one.
+#[test]
+fn group_commit_keeps_the_last_durable_header() {
+    let mut fs = FileSystem::create(DiskMemory::new(16 * 1024 * 1024), None, 0, 0).unwrap();
+    fs.set_group_commit(true).unwrap();
+    let mut durable = fs.header.generation();
+    for i in 0..3 * HEADER_RING {
+        let before = fs.header.generation();
+        fs.tx(|tx| {
+            tx.create_node(
+                TreePtr::root(),
+                &format!("{i}"),
+                Node::MODE_FILE | 0o644,
+                0,
+                0,
+            )
+        })
+        .unwrap();
+        if fs.pending_commits == 1 {
+            // This transaction found the group full and synced the one before it
+            durable = before;
+        }
+        assert!(fs.header.generation() - durable < HEADER_RING);
+    }
 }

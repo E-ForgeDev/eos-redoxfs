@@ -19,6 +19,9 @@ use crate::{
     ALLOC_LIST_ENTRIES, DIR_ENTRY_MAX_LENGTH, HEADER_RING,
 };
 
+/// Most transactions that may share one header write
+const GROUP_COMMIT_MAX: u64 = HEADER_RING / 2;
+
 pub(crate) fn level_data(node: &TreeData<Node>) -> Result<&NodeLevelData> {
     node.data().level_data().ok_or_else(|| {
         #[cfg(feature = "log")]
@@ -72,6 +75,8 @@ pub struct Transaction<'a, D: Disk> {
     pub(crate) allocator: Allocator,
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
+    /// Blocks that can be used again when the header without them is durable
+    freed: Vec<BlockAddr>,
     pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
 }
 
@@ -86,12 +91,27 @@ impl<'a, D: Disk> Transaction<'a, D> {
             allocator,
             allocator_log: VecDeque::new(),
             deallocate: Vec::new(),
+            freed: Vec::new(),
             write_cache: BTreeMap::new(),
         }
     }
 
     pub fn commit(mut self, squash: bool) -> Result<()> {
-        self.sync(squash)?;
+        if self.fs.group_commit && !squash {
+            // The generation picks the header's place in the ring. Never go round so far that the
+            // next header overwrites the last durable one. The allocator log is rebuilt from the
+            // free blocks, so none may be pending then.
+            if self.fs.pending_commits >= GROUP_COMMIT_MAX || self.should_gc() {
+                self.sync_earlier()?;
+            }
+            if !self.write_blocks(false)? {
+                return Ok(());
+            }
+            self.fs.pending_commits += 1;
+            self.fs.pending_free.append(&mut self.freed);
+        } else {
+            self.sync(squash)?;
+        }
         self.fs.header = self.header;
         self.fs.allocator = self.allocator;
         Ok(())
@@ -109,7 +129,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ctx: &mut dyn AllocCtx,
         meta: BlockMeta,
     ) -> Result<BlockAddr> {
-        match self.allocator.allocate(meta) {
+        let mut addr_opt = self.allocator.allocate(meta);
+        if addr_opt.is_none() && self.fs.needs_sync() {
+            // Get back what earlier transactions freed
+            self.sync_earlier()?;
+            addr_opt = self.allocator.allocate(meta);
+        }
+        match addr_opt {
             Some(addr) => {
                 self.allocator_log.push_back(AllocEntry::allocate(addr));
                 ctx.allocate(addr);
@@ -163,6 +189,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
     }
 
+    /// Whether it is time to rebuild the allocator log
+    fn should_gc(&self) -> bool {
+        self.header.generation() % ALLOC_GC_THRESHOLD == 0
+            && self.header.generation() >= ALLOC_GC_THRESHOLD
+            && self.allocator.free() > 0
+    }
+
     /// Drain `self.allocator_log` and `self.deallocate`,
     /// updating the [`AllocList`] with the resulting state.
     ///
@@ -174,10 +207,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// This rebuild can be forced by setting `force_squash` to `true`.
     fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
         let mut prev_ptr = BlockPtr::default();
-        let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
-            && self.header.generation() >= ALLOC_GC_THRESHOLD
-            && self.allocator.free() > 0;
-        if force_squash || should_gc {
+        if force_squash || self.should_gc() {
             // Clear and rebuild alloc log
             self.allocator_log.clear();
             let levels = self.allocator.levels();
@@ -241,7 +271,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // De-allocate old blocks (after allocation to prevent re-use)
         //TODO: optimize allocator log in memory
         while let Some(addr) = self.deallocate.pop() {
-            self.allocator.deallocate(addr);
+            self.freed.push(addr);
             self.allocator_log.push_back(AllocEntry::deallocate(addr));
         }
 
@@ -264,8 +294,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
         Ok(true)
     }
 
-    /// Write all changes cached in this [`Transaction`] to disk.
-    pub fn sync(&mut self, force_squash: bool) -> Result<bool> {
+    /// Write all blocks of this [`Transaction`] and update its header, but do not write the header.
+    /// Returns `false` if there are no changes.
+    fn write_blocks(&mut self, force_squash: bool) -> Result<bool> {
         // Make sure alloc is synced
         self.sync_allocator(force_squash)?;
 
@@ -294,33 +325,37 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Ok(false);
         }
 
-        // The header must not reach the medium before the blocks it points to: mounting takes the
-        // newest valid header and does not look back if one of its blocks is missing.
-        self.fs.disk.sync()?;
-
         // Update header to next generation
-        let gen = self.header.update(self.fs.cipher_opt.as_ref());
-        let gen_block = gen % HEADER_RING;
-
-        // Write header
-        let count = unsafe {
-            self.fs
-                .disk
-                .write_at(self.fs.block + gen_block, &self.header)?
-        };
-        if count != mem::size_of_val(&self.header) {
-            // Read wrong number of bytes
-            #[cfg(feature = "log")]
-            log::error!("SYNC: WRONG NUMBER OF BYTES");
-            return Err(Error::new(EIO));
-        }
-
-        // The next transaction may overwrite blocks that only the previous header still uses, so
-        // this header must be durable before that. It also makes a committed change durable.
-        self.fs.disk.sync()?;
-
+        self.header.update(self.fs.cipher_opt.as_ref());
         self.header_changed = false;
         Ok(true)
+    }
+
+    /// Write all changes cached in this [`Transaction`] to disk.
+    pub fn sync(&mut self, force_squash: bool) -> Result<bool> {
+        // Blocks freed by earlier transactions must be usable by now, a squash would lose them
+        self.sync_earlier()?;
+
+        let changed = self.write_blocks(force_squash)?;
+        if changed {
+            self.fs.write_header(&self.header)?;
+        }
+        for addr in self.freed.drain(..) {
+            self.allocator.deallocate(addr);
+        }
+        Ok(changed)
+    }
+
+    /// Make the transactions before this one durable, so that the blocks they freed can be used
+    fn sync_earlier(&mut self) -> Result<()> {
+        if self.fs.needs_sync() {
+            let freed = self.fs.pending_free.clone();
+            self.fs.sync()?;
+            for addr in freed {
+                self.allocator.deallocate(addr);
+            }
+        }
+        Ok(())
     }
 
     pub fn read_block<T: BlockTrait + DerefMut<Target = [u8]>>(

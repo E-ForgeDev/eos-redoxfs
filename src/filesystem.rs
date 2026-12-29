@@ -24,7 +24,8 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec,
 };
-use syscall::error::{Error, Result, EKEYREJECTED, ENOENT, ENOKEY};
+use core::mem;
+use syscall::error::{Error, Result, EIO, EKEYREJECTED, ENOENT, ENOKEY};
 use xts_mode::{get_tweak_default, Xts128};
 
 #[cfg(feature = "std")]
@@ -50,6 +51,12 @@ pub struct FileSystem<D: Disk> {
     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
+    /// See [`FileSystem::set_group_commit`]
+    pub(crate) group_commit: bool,
+    /// Number of transactions committed in memory since the header was last written to disk
+    pub(crate) pending_commits: u64,
+    /// Blocks freed by those transactions. The header on disk may still use them.
+    pub(crate) pending_free: Vec<BlockAddr>,
 }
 
 impl<D: Disk> FileSystem<D> {
@@ -116,6 +123,9 @@ impl<D: Disk> FileSystem<D> {
                 cipher_opt,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
+                group_commit: false,
+                pending_commits: 0,
+                pending_free: Vec::new(),
             };
 
             unsafe { fs.reset_allocator()? };
@@ -203,6 +213,9 @@ impl<D: Disk> FileSystem<D> {
             cipher_opt,
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
+            group_commit: false,
+            pending_commits: 0,
+            pending_free: Vec::new(),
         };
 
         // Write header generation zero
@@ -265,6 +278,66 @@ impl<D: Disk> FileSystem<D> {
         let mut tx = Transaction::new(self);
         tx.release_unused_nodes()?;
         tx.commit(true)
+    }
+
+    /// Let several transactions share one header write, and with it the two disk syncs it needs.
+    ///
+    /// A transaction still writes its blocks at once, but not the header, so a power cut can undo
+    /// the transactions since the last [`FileSystem::sync`]. It undoes the newest ones and never
+    /// leaves a mix. The caller must call `sync` soon after a change, when durability is asked
+    /// for, and before it drops the filesystem.
+    pub fn set_group_commit(&mut self, group_commit: bool) -> Result<()> {
+        self.sync()?;
+        self.group_commit = group_commit;
+        Ok(())
+    }
+
+    /// Whether there are transactions that only [`FileSystem::sync`] makes durable
+    pub fn needs_sync(&self) -> bool {
+        self.pending_commits > 0
+    }
+
+    /// Make every committed transaction durable
+    pub fn sync(&mut self) -> Result<()> {
+        if self.needs_sync() {
+            let header = self.header;
+            self.write_header(&header)?;
+            self.pending_commits = 0;
+            for addr in mem::take(&mut self.pending_free) {
+                self.allocator.deallocate(addr);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a header whose blocks have all been written
+    pub(crate) fn write_header(&mut self, header: &Header) -> Result<()> {
+        // The header must not reach the medium before the blocks it points to: mounting takes the
+        // newest valid header and does not look back if one of its blocks is missing.
+        self.disk.sync()?;
+
+        let gen_block = header.generation() % HEADER_RING;
+        let count = unsafe { self.disk.write_at(self.block + gen_block, header)? };
+        if count != mem::size_of_val(header) {
+            // Wrote wrong number of bytes
+            #[cfg(feature = "log")]
+            log::error!("WRITE_HEADER: WRONG NUMBER OF BYTES");
+            return Err(Error::new(EIO));
+        }
+
+        // The next transaction may overwrite blocks that only the previous header still uses, so
+        // this header must be durable before that. It also makes a committed change durable.
+        self.disk.sync()
+    }
+
+    /// Number of free blocks, including those that become usable with the next sync
+    pub fn free_blocks(&self) -> u64 {
+        let pending: u64 = self
+            .pending_free
+            .iter()
+            .map(|addr| addr.level().blocks::<u64>())
+            .sum();
+        self.allocator.free() + pending
     }
 
     /// start a filesystem transaction, required for making any changes
