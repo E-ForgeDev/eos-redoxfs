@@ -128,6 +128,11 @@ impl<T: Disk> Disk for DiskCache<T> {
         Ok(written)
     }
 
+    fn sync(&mut self) -> Result<()> {
+        // Writes go straight through, so only the disk below has anything to commit.
+        self.inner.sync()
+    }
+
     fn size(&mut self) -> Result<u64> {
         self.inner.size()
     }

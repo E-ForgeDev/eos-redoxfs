@@ -31,6 +31,13 @@ impl<T: Read + Write + Seek> Disk for DiskIo<T> {
         Ok(count)
     }
 
+    /// `Write::flush` is all this type can ask for. For a `File` it does nothing, so a `T` that
+    /// must survive a power cut has to do the real sync in its `flush`.
+    fn sync(&mut self) -> Result<()> {
+        try_disk!(self.0.flush());
+        Ok(())
+    }
+
     fn size(&mut self) -> Result<u64> {
         let size = try_disk!(self.0.seek(SeekFrom::End(0)));
         Ok(size)

@@ -941,7 +941,11 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         let fmaps = &mut self.fmap;
 
-        self.fs.tx(|tx| file.sync(fmaps, tx))
+        self.fs.tx(|tx| file.sync(fmaps, tx))?;
+
+        // A commit syncs the disk itself, but there may have been nothing to commit, and an
+        // earlier commit may have failed to sync.
+        self.fs.disk.sync()
     }
 
     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {

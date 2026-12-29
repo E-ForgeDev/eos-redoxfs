@@ -1,12 +1,13 @@
 use crate::{
     htree::{HTreeHash, HTreeNode, HTreePtr, HTREE_IDX_ENTRIES},
     transaction::{level_data, level_data_mut, FsCtx},
-    BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList, DiskMemory, DiskSparse,
+    BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList, Disk, DiskMemory, DiskSparse,
     FileSystem, Node, TreePtr, ALLOC_GC_THRESHOLD, BLOCK_SIZE,
 };
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
-use std::{fs, time};
+use std::{cell::RefCell, fs, rc::Rc, time};
+use syscall::error::Result;
 
 static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1282,4 +1283,145 @@ fn a_dir_split_must_not_lose_entries() {
             &missing[..std::cmp::min(5, missing.len())]
         );
     });
+}
+
+/// What reached a [`PowerCutDisk`], in order.
+enum DiskEvent {
+    Write(u64, Vec<u8>),
+    Sync,
+    /// The test's own mark: this many transactions have been committed.
+    Committed(usize),
+}
+
+/// A disk with a volatile write cache, recorded so that the power can be cut at any moment.
+struct PowerCutDisk {
+    inner: DiskMemory,
+    events: Rc<RefCell<Vec<DiskEvent>>>,
+}
+
+impl Disk for PowerCutDisk {
+    unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(block, buffer)
+    }
+
+    unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
+        self.events
+            .borrow_mut()
+            .push(DiskEvent::Write(block, buffer.to_vec()));
+        self.inner.write_at(block, buffer)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.events.borrow_mut().push(DiskEvent::Sync);
+        Ok(())
+    }
+
+    fn size(&mut self) -> Result<u64> {
+        self.inner.size()
+    }
+}
+
+/// Cut the power after every single write, with the unsynced writes reaching the medium in full,
+/// in part or not at all. The filesystem must open, hold every transaction committed before the
+/// cut, and have every file whole.
+#[test]
+fn power_cut_never_loses_the_filesystem() {
+    const SIZE: u64 = 4 * 1024 * 1024;
+    const FILES: usize = 8;
+    const ROUNDS: usize = 60;
+    const SECTOR: usize = 512;
+    const LEN: usize = 24 * 1024;
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let disk = PowerCutDisk {
+        inner: DiskMemory::new(SIZE),
+        events: events.clone(),
+    };
+    let mut fs = FileSystem::create(disk, None, 0, 0).unwrap();
+    events.borrow_mut().push(DiskEvent::Committed(0));
+
+    // Each round replaces one file, so blocks are freed and reused all the time.
+    for round in 0..ROUNDS {
+        let name = format!("f{}", round % FILES);
+        fs.tx(|tx| {
+            if round >= FILES {
+                tx.remove_node(TreePtr::root(), &name, Node::MODE_FILE)?;
+            }
+            let node = tx.create_node(TreePtr::root(), &name, Node::MODE_FILE | 0o644, 0, 0)?;
+            tx.write_node(node.ptr(), 0, &[round as u8 + 1; LEN], 0, 0)?;
+            Ok(())
+        })
+        .unwrap();
+        events.borrow_mut().push(DiskEvent::Committed(round + 1));
+    }
+    drop(fs);
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let events = events.borrow();
+    let mut durable = vec![0; SIZE as usize];
+    let mut cached: Vec<(u64, &[u8])> = Vec::new();
+    let mut committed = None;
+    let mut cuts = 0;
+    for event in events.iter() {
+        match event {
+            DiskEvent::Committed(count) => committed = Some(*count),
+            DiskEvent::Write(block, data) => cached.push((*block, data)),
+            DiskEvent::Sync => {
+                for (block, data) in cached.drain(..) {
+                    let at = (block * BLOCK_SIZE) as usize;
+                    durable[at..at + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        // Before mkfs has finished there is nothing to lose.
+        let Some(committed) = committed else { continue };
+
+        for _ in 0..6 {
+            let mut disk = DiskMemory::new(SIZE);
+            unsafe { disk.write_at(0, &durable).unwrap() };
+            for (block, data) in &cached {
+                let mut block_data = vec![0; data.len()];
+                unsafe { disk.read_at(*block, &mut block_data).unwrap() };
+                let kind = random() % 3;
+                for (old, new) in block_data.chunks_mut(SECTOR).zip(data.chunks(SECTOR)) {
+                    if kind == 0 || (kind == 1 && random() % 2 == 0) {
+                        old.copy_from_slice(new);
+                    }
+                }
+                unsafe { disk.write_at(*block, &block_data).unwrap() };
+            }
+
+            cuts += 1;
+            let mut fs = FileSystem::open(disk, None, None, true)
+                .unwrap_or_else(|err| panic!("cut {cuts}: does not open: {err}"));
+            let mut newest = 0;
+            for file in 0..FILES {
+                let name = format!("f{file}");
+                let Ok(node) = fs.tx(|tx| tx.find_node(TreePtr::root(), &name)) else {
+                    assert!(file >= committed, "cut {cuts}: {name} is gone");
+                    continue;
+                };
+                let mut data = vec![0; LEN];
+                let count = fs
+                    .tx(|tx| tx.read_node(node.ptr(), 0, &mut data, 0, 0))
+                    .unwrap_or_else(|err| panic!("cut {cuts}: {name} is unreadable: {err}"));
+                assert_eq!(count, LEN, "cut {cuts}: {name} is short");
+                assert!(data.iter().all(|b| *b == data[0]), "cut {cuts}: {name}");
+                assert_eq!((data[0] as usize - 1) % FILES, file, "cut {cuts}: {name}");
+                newest = newest.max(data[0] as usize);
+            }
+            assert!(
+                newest == committed || newest == committed + 1,
+                "cut {cuts}: {committed} transactions committed, {newest} found"
+            );
+        }
+    }
+    assert!(cuts > 1000, "only {cuts} cuts");
 }
