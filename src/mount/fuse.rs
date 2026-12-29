@@ -321,7 +321,10 @@ impl<D: Disk> Filesystem for Fuse<'_, D> {
     }
 
     fn fsync(&mut self, _req: &Request, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        reply.ok();
+        match self.fs.disk.sync() {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err.errno),
+        }
     }
 
     fn readdir(

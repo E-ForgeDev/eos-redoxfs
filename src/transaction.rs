@@ -294,6 +294,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Ok(false);
         }
 
+        // The header must not reach the medium before the blocks it points to: mounting takes the
+        // newest valid header and does not look back if one of its blocks is missing.
+        self.fs.disk.sync()?;
+
         // Update header to next generation
         let gen = self.header.update(self.fs.cipher_opt.as_ref());
         let gen_block = gen % HEADER_RING;
@@ -310,6 +314,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
             log::error!("SYNC: WRONG NUMBER OF BYTES");
             return Err(Error::new(EIO));
         }
+
+        // The next transaction may overwrite blocks that only the previous header still uses, so
+        // this header must be durable before that. It also makes a committed change durable.
+        self.fs.disk.sync()?;
 
         self.header_changed = false;
         Ok(true)
