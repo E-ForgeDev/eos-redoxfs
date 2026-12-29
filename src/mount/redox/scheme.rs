@@ -930,7 +930,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         let _file = Handle::get_resource(self.handles.get(&id))?;
         stat.f_bsize = BLOCK_SIZE as u32;
         stat.f_blocks = self.fs.header.size() / (stat.f_bsize as u64);
-        stat.f_bfree = self.fs.allocator().free();
+        stat.f_bfree = self.fs.free_blocks();
         stat.f_bavail = stat.f_bfree;
 
         Ok(())
@@ -943,9 +943,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
         self.fs.tx(|tx| file.sync(fmaps, tx))?;
 
-        // A commit syncs the disk itself, but there may have been nothing to commit, and an
-        // earlier commit may have failed to sync.
-        self.fs.disk.sync()
+        self.fs.sync()
     }
 
     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
