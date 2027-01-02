@@ -85,9 +85,10 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
     pub fn new(
         scheme_name: String,
         mounted_path: String,
-        fs: FileSystem<D>,
+        mut fs: FileSystem<D>,
         socket: &'sock Socket,
     ) -> Result<FileScheme<'sock, D>> {
+        fs.track_released_nodes();
         Ok(FileScheme {
             scheme_name: RedoxScheme::new(scheme_name)
                 .expect("scheme name for FileScheme is not valid"),
@@ -106,6 +107,17 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                 )?
             },
         })
+    }
+
+    /// Drop the cached pages of deleted files. To be called before a node is opened: it may have
+    /// got the id of a deleted one, and must not inherit its pages.
+    fn forget_released_nodes(&mut self) {
+        for id in self.fs.take_released_nodes() {
+            // A node is never released while it is in use
+            if self.fmap.get(&id).is_some_and(|info| !info.in_use()) {
+                self.fmap.remove(&id).unwrap().free();
+            }
+        }
     }
 
     /// Resolve a symbolic link of given `node`. `full_path` must be non-canonicalized path from root node.
@@ -386,6 +398,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 
         let node_ptr = handle.resource().unwrap().node_ptr();
         {
+            self.forget_released_nodes();
             let fmap_info = self
                 .fmap
                 .entry(node_ptr.id())
@@ -1112,6 +1125,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
         let node_ptr = (&resource as &'_ dyn Resource<D>).node_ptr();
         {
+            self.forget_released_nodes();
             let fmap_info = self
                 .fmap
                 .entry(node_ptr.id())

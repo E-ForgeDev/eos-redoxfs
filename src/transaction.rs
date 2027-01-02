@@ -1386,6 +1386,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe {
                 self.deallocate(&mut FsCtx, node_addr);
             }
+            if let Some(released_nodes) = &mut self.fs.released_nodes {
+                released_nodes.push(node_ptr.id());
+            }
         }
         Ok(())
     }

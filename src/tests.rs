@@ -1534,3 +1534,47 @@ fn group_commit_keeps_the_last_durable_header() {
         assert!(fs.header.generation() - durable < HEADER_RING);
     }
 }
+
+/// A new file gets the id of a deleted one. Whoever caches by id has to hear about it, also when
+/// the file was still open at the time it was unlinked.
+#[test]
+fn released_nodes_are_reported_before_their_id_is_used_again() {
+    with_redoxfs(|mut fs| {
+        let root = TreePtr::<Node>::root();
+        let create = |fs: &mut FileSystem<_>, name: &str| {
+            fs.tx(|tx| tx.create_node(root, name, Node::MODE_FILE | 0o644, 1, 0))
+                .unwrap()
+                .ptr()
+        };
+
+        // Not tracked unless asked for: nobody would empty the list
+        create(&mut fs, "zero");
+        fs.tx(|tx| tx.remove_node(root, "zero", Node::MODE_FILE))
+            .unwrap();
+        assert!(fs.take_released_nodes().is_empty());
+
+        fs.track_released_nodes();
+        let first = create(&mut fs, "first");
+        fs.tx(|tx| tx.remove_node(root, "first", Node::MODE_FILE))
+            .unwrap();
+        let second = create(&mut fs, "second");
+        assert_eq!(first.id(), second.id(), "the id is used again");
+        assert_eq!(fs.take_released_nodes(), [first.id()]);
+        assert!(fs.take_released_nodes().is_empty());
+
+        // Open while it is unlinked: released by the close, not by the unlink
+        fs.tx(|tx| tx.on_open_node(second)).unwrap();
+        fs.tx(|tx| tx.remove_node(root, "second", Node::MODE_FILE))
+            .unwrap();
+        assert!(fs.take_released_nodes().is_empty());
+        fs.tx(|tx| tx.on_close_node(second)).unwrap();
+        assert_eq!(fs.take_released_nodes(), [second.id()]);
+
+        // A file that a rename replaces is deleted too
+        create(&mut fs, "new");
+        let old = create(&mut fs, "old");
+        fs.tx(|tx| tx.rename_node(root, "new", root, "old"))
+            .unwrap();
+        assert_eq!(fs.take_released_nodes(), [old.id()]);
+    });
+}

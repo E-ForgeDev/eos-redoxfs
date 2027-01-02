@@ -442,6 +442,16 @@ impl FileMmapInfo {
         self.open_fds > 0 || self.ranges.iter().any(|(_, fmap)| fmap.rc > 0)
     }
 
+    /// Give back the memory. Only when nothing is mapped: the pages are lent to programs.
+    pub fn free(self) {
+        if self.in_use() || self.base.is_null() {
+            return;
+        }
+        if let Err(e) = unsafe { libredox::call::munmap(self.base.cast(), self.size) } {
+            log::error!("Munmap error {e}");
+        }
+    }
+
     pub fn stale(&self) -> bool {
         // TODO: should this be any?
         // TODO: stale by duration/memory pressure
@@ -648,6 +658,8 @@ impl<D: Disk> Resource<D> for FileResource {
         for (range, v_opt) in affected_fmaps {
             //dbg!(&range);
             let range_size = range.end - range.start;
+            // A range nobody maps is only a cache, and a write since then has made it outdated
+            let v_opt = v_opt.filter(|fmap| fmap.rc > 0 || fmap.version == fmap_info.version);
             if let Some(mut fmap) = v_opt {
                 fmap.rc += 1;
                 fmap.flags |= flags;
@@ -719,13 +731,10 @@ impl<D: Disk> Resource<D> for FileResource {
 
             // if this fmap version is outdated it's no use
             if fmap_info.stale() {
-                let fmap = fmaps
+                fmaps
                     .remove(&self.node_ptr.id())
-                    .expect("fmap_info must exist");
-
-                if let Err(e) = unsafe { libredox::call::munmap(fmap.base as *mut _, fmap.size) } {
-                    log::error!("Munmap error {e}");
-                }
+                    .expect("fmap_info must exist")
+                    .free();
             }
         }
 
@@ -750,6 +759,11 @@ impl<D: Disk> Resource<D> for FileResource {
     fn sync(&mut self, fmaps: &mut Fmaps, tx: &mut Transaction<D>) -> Result<()> {
         if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
             for (range, fmap) in fmap_info.ranges.iter_mut() {
+                // `funmap` has written it already. Since then the file may have been written to,
+                // and writing the old pages again would undo that.
+                if fmap.rc == 0 {
+                    continue;
+                }
                 unsafe {
                     fmap.sync(
                         self.node_ptr,
