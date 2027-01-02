@@ -1,32 +1,37 @@
-# eos-redoxfs
+<p align="center"><img src=".github/readme/banner.svg" alt="eos-redoxfs: The filesystem of E-OS" width="100%"></p>
 
-**E-OS fork of [`redox-os/redoxfs`](https://gitlab.redox-os.org/redox-os/redoxfs).** Part of the [**E-OS**](https://github.com/Gh0s777tt/E-OS) ecosystem — a hardened, Crimson-branded downstream of [Redox OS](https://www.redox-os.org).
+![fork of: redox-os/redoxfs](.github/readme/fork.svg) ![license: MIT](.github/readme/license.svg) ![branch: master](.github/readme/branch.svg)
 
-This repository is **RedoxFS**, the Redox filesystem (with optional full-disk encryption).
+[**E-OS**](https://gitlab.com/E-ForgeDev/e-os) · [**Upstream**](https://gitlab.redox-os.org/redox-os/redoxfs) · [**Polski**](README.pl.md)
 
-## E-OS changes vs upstream
+A copy-on-write filesystem with optional encryption of the whole disk.
 
-- **Hardware AES-XTS** for full-disk encryption via **ARMv8 Crypto Extensions**, runtime-detected through `/scheme/sys/cpu` (R-502b).
+## Place in the system
 
-## How it's pinned
+```text
+disk driver → eos-redoxfs → files
+```
 
-The E-OS build pins this fork in [`recipes/core/redoxfs/recipe.toml`](https://github.com/Gh0s777tt/E-OS/blob/main/recipes/core/redoxfs/recipe.toml):
+## What we changed and why
 
-- branch **`master`** · rev **`ce461328b3c3`**
-- up to date with upstream
+| Area | Change | Why |
+|---|---|---|
+| Power cuts | Writes are ordered with a disk flush, and several changes share one | The disk stays consistent, without a large slowdown |
+| Directories | Splitting a large directory keeps every entry | Files do not disappear |
+| Truncation | The removed part is cleared and its space is freed | Old data does not come back |
+| Encryption | AES-XTS uses the processor instructions on aarch64 | An encrypted disk is faster |
 
-## Build standalone
+These are the main ones. Everything we added is in the [history of `master`](https://gitlab.com/E-ForgeDev/eos-redoxfs/-/commits/master).
 
-This fork is normally built by the E-OS cookbook (`make CI=1 …` in the [main repo](https://github.com/Gh0s777tt/E-OS)). To build it on its own you need the Redox toolchain; see the main repo's [build guide](https://github.com/Gh0s777tt/E-OS/blob/main/docs/building.md).
+## Build
 
-## Hosting
+The main repository builds it as part of the system, from [`recipes/core/redoxfs/recipe.toml`](https://gitlab.com/E-ForgeDev/e-os/-/blob/main/recipes/core/redoxfs/recipe.toml):
 
-**GitLab (source of truth):** https://gitlab.com/e-os/eos-redoxfs  
-**GitHub (read-only mirror):** https://github.com/Gh0s777tt/eos-redoxfs
-
-## License
-
-MIT (inherited from upstream Redox). The E-OS project as a whole is AGPL-3.0; see the [main repo](https://github.com/Gh0s777tt/E-OS/blob/main/LICENSE).
+```sh
+git clone https://gitlab.com/E-ForgeDev/e-os.git && cd e-os
+bash scripts/eos-build.sh x86_64
+```
 
 ---
-[E-OS main repo](https://github.com/Gh0s777tt/E-OS) · [Docs](https://github.com/Gh0s777tt/E-OS/tree/main/docs) · [Upstream](https://gitlab.redox-os.org/redox-os/redoxfs)
+
+[Report a vulnerability](https://gitlab.com/E-ForgeDev/e-os/-/blob/main/SECURITY.md) · MIT, as upstream · Developed on GitLab, copied to GitHub
