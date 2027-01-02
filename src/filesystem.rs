@@ -51,6 +51,8 @@ pub struct FileSystem<D: Disk> {
     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
+    /// See [`FileSystem::track_released_nodes`]
+    pub(crate) released_nodes: Option<Vec<u32>>,
     /// See [`FileSystem::set_group_commit`]
     pub(crate) group_commit: bool,
     /// Number of transactions committed in memory since the header was last written to disk
@@ -60,6 +62,22 @@ pub struct FileSystem<D: Disk> {
 }
 
 impl<D: Disk> FileSystem<D> {
+    /// Remember the ids of deleted nodes, for [`FileSystem::take_released_nodes`].
+    ///
+    /// The id of a deleted node goes to the next node that is created. Whoever keeps anything by
+    /// node id must forget it in between, or it ends up in a file it does not belong to.
+    pub fn track_released_nodes(&mut self) {
+        self.released_nodes.get_or_insert_with(Vec::new);
+    }
+
+    /// The ids of the nodes deleted since the last call. An id may already be in use again.
+    pub fn take_released_nodes(&mut self) -> Vec<u32> {
+        self.released_nodes
+            .as_mut()
+            .map(mem::take)
+            .unwrap_or_default()
+    }
+
     /// Open a file system on a disk
     pub fn open(
         mut disk: D,
@@ -123,6 +141,7 @@ impl<D: Disk> FileSystem<D> {
                 cipher_opt,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
+                released_nodes: None,
                 group_commit: false,
                 pending_commits: 0,
                 pending_free: Vec::new(),
@@ -213,6 +232,7 @@ impl<D: Disk> FileSystem<D> {
             cipher_opt,
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
+            released_nodes: None,
             group_commit: false,
             pending_commits: 0,
             pending_free: Vec::new(),
